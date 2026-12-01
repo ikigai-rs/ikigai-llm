@@ -1,6 +1,6 @@
 [package]
 name = "ikigai-llm"
-version = "0.21.1"
+version = "0.22.0"
 edition = "2021"
 # The measured floor (ledger #181), and what the shared CI's msrv job now runs clippy + test
 # on. Measured 2026-10-13 on a FRESH resolve, which is what CI builds (Cargo.lock is not
@@ -31,8 +31,9 @@ categories = ["web-programming"]
 # are still in its API, so the move is breaking again, hence llm 0.20.0. 0.4.0 is core 0.4.0
 # (scope opacity, structured denials; the cascade, ledger #3893/#3929): core's types are in
 # this crate's API, so a consumer on core 0.3 cannot mix them, hence llm 0.21.0. "0.4.0"
-# admits 0.4.x only.
-ikigai-core = "0.4.0"
+# admitted 0.4.x only.
+# Core 0.5 cascade: 0.5.7 enables clean reuse by default.
+ikigai-core = "0.5.7"
 # The HTTP I/O seam (HttpTransport) + wire types. The host injects one transport
 # (ureq/reqwest natively, fetch in the browser) and http + llm share it — no HTTP
 # client or executor baked into this crate. `net_allows_port` (since 0.1.7) is the
@@ -53,8 +54,8 @@ ikigai-core = "0.4.0"
 # two cores. 0.7.0 requires cut authority for HTTP writes and makes `Method` non-exhaustive
 # (ledger #1880): `HttpTransport` is public here, so the next release is llm 0.21.0. 0.8.0 is
 # the ikigai-http release on core 0.4.0 (the cascade, ledger #3893/#3929): with core on 0.4,
-# http must be too or the graph links two cores. A ceiling too: "0.8.0" admits 0.8.x only.
-ikigai-http = "0.8.0"
+# http had to match; 0.9.0 moves it to core 0.5.
+ikigai-http = "0.9.0"
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -81,16 +82,17 @@ futures = "0.3"
 # space so deterministic endpoints are actually probed (ledger #2576).
 # 0.14.0 is the release on ikigai-core 0.3.0 (ledger #2965). 0.15.0 is the release on core
 # 0.4.0 (scope opacity, structured denials; the cascade, ledger #3893/#3929).
-ikigai-conformance = "0.15.0"
+ikigai-conformance = "0.16.0"
 # The real secrets space (`urn:secret:{name}`) over its file store in a scratch
 # directory, for `tests/secret_key.rs`: a provider's `api_key_secret` is read
 # from it by the test host's `SecretReader` (ledger #2691, #2706), and the space
 # proves a model caller cannot read the key there. Dev-only: the library takes
 # the host's reader and links no secrets crate. 0.5.0 is the release on ikigai-core
 # 0.4 (wave 4 of the core 0.4.0 cascade, ledger #3893, #3913), so the secrets space mounts
-# beside llm in one kernel again and the test-only core 0.3 alias is gone. "0.5.0" admits
-# 0.5.x only.
+# beside llm in one kernel again. It remains on core 0.4 pending its cascade release.
 ikigai-secret = "0.5.0"
+# Waits for ikigai-secret on core 0.5; its test kernel stays on core 0.4.
+ikigai-core-04 = { package = "ikigai-core", version = "0.4.3" }
 # A blocking HTTP client for the `ask` example's live smoke test (a real
 # HttpTransport against a running Ollama). Dev-only — never in the shipped crate.
 ureq = "2"
