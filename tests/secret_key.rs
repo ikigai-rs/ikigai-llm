@@ -6,7 +6,7 @@
 //! (ledger #2706).
 //!
 //! The secrets space is the real one (`ikigai_secret::space`) over its file store
-//! in a scratch directory, with a separate core 0.4 kernel so a test can try to read the key
+//! in a scratch directory, mounted beside llm so a test can try to read the key
 //! the way a caller would; the host's reader is [`HostSecrets`] over the same
 //! store; the provider is [`Stub`], an in-process
 //! [`HttpTransport`] that answers like an OpenAI-shaped API (401 without the right
@@ -17,7 +17,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use ikigai_core::{
-    ArgRef, Capability, EndpointSpace, Error, Iri, Kernel, Representation, Request, Verb,
+    ArgRef, Capability, EndpointSpace, Error, Fallback, Iri, Kernel, Representation, Request,
+    Space, Verb,
 };
 use ikigai_http::{HttpRequest, HttpResponse, HttpTransport};
 use ikigai_llm::{space, space_with_secrets, use_scope, OpenAiConfig, Registry, SecretReader};
@@ -91,8 +92,7 @@ struct HostSecrets(Arc<FileBackend>);
 impl SecretReader for HostSecrets {
     fn read(&self, name: &str) -> ikigai_core::Result<Vec<u8>> {
         self.0
-            .get(name)
-            .map_err(|e| Error::Endpoint(e.to_string()))?
+            .get(name)?
             .ok_or_else(|| Error::NotFound(format!("no secret `{name}`")))
     }
 }
@@ -128,7 +128,7 @@ const NAMED_DISCOVERING: &str = r#"{ "default": "remote", "providers": {
                 "api_key_secret": "remote-api-key" } } }"#;
 
 /// The llm space, reading keys through the host's reader, with the real secrets
-/// store shared as data with the separate secrets kernel.
+/// space beside it, in one kernel.
 fn kernel(stub: Arc<Stub>, store: &Store, json: &str) -> Kernel {
     let transport: Arc<dyn HttpTransport> = stub;
     let llm: EndpointSpace = space_with_secrets(
@@ -136,7 +136,9 @@ fn kernel(stub: Arc<Stub>, store: &Store, json: &str) -> Kernel {
         Arc::new(HostSecrets(store.backend())),
         Registry::from_json(json).unwrap(),
     );
-    Kernel::new(Arc::new(llm))
+    let secrets = ikigai_secret::space(store.backend());
+    let spaces: Vec<Arc<dyn Space>> = vec![Arc::new(llm), Arc::new(secrets)];
+    Kernel::new(Arc::new(Fallback::new(spaces)))
 }
 
 fn ask(iri: &str) -> Request {
@@ -350,10 +352,11 @@ fn a_keyed_provider_without_a_reader_refuses_and_sends_nothing() {
     store.backend().set(SECRET, KEY.as_bytes()).unwrap();
     let stub = Stub::new();
     let transport: Arc<dyn HttpTransport> = stub.clone();
-    let k = Kernel::new(Arc::new(space(
-        transport,
-        Registry::from_json(NAMED).unwrap(),
-    )));
+    let spaces: Vec<Arc<dyn Space>> = vec![
+        Arc::new(space(transport, Registry::from_json(NAMED).unwrap())),
+        Arc::new(ikigai_secret::space(store.backend())),
+    ];
+    let k = Kernel::new(Arc::new(Fallback::new(spaces)));
     let caller = scoped(&[
         "urn:cap:net:api.example.com",
         "urn:cap:llm:use:remote",
@@ -535,7 +538,11 @@ fn a_provider_built_in_code_may_name_a_secret() {
     let stub = Stub::new();
     let transport: Arc<dyn HttpTransport> = stub.clone();
     let llm = space(transport, Registry::single(config));
-    let k = Kernel::new(Arc::new(llm));
+    let spaces: Vec<Arc<dyn Space>> = vec![
+        Arc::new(llm),
+        Arc::new(ikigai_secret::space(store.backend())),
+    ];
+    let k = Kernel::new(Arc::new(Fallback::new(spaces)));
     let rep = run(&k, ask("urn:llm:remote:ask"), &granted()).unwrap();
     assert_eq!(text(&rep), "Hello there!");
 }
@@ -555,19 +562,8 @@ fn the_grants_a_model_caller_needs_cannot_read_the_key() {
     let rep = run(&k, ask("urn:llm:remote:ask"), &granted()).unwrap();
     assert_eq!(text(&rep), "Hello there!");
 
-    // Waits for ikigai-secret on core 0.5: issue the same text scopes in its own kernel.
-    let secrets = ikigai_core_04::Kernel::new(Arc::new(ikigai_secret::space(store.backend())));
-    let request = ikigai_core_04::Request::new(
-        ikigai_core_04::Verb::Source,
-        ikigai_core_04::Iri::parse("urn:secret:remote-api-key").unwrap(),
-    );
-    let cap = ikigai_core_04::Capability::scoped([
-        "urn:cap:net:api.example.com".to_string(),
-        "urn:cap:llm:use:remote".to_string(),
-    ]);
-    let result = futures::executor::block_on(secrets.issue(request, &cap));
-    assert!(
-        matches!(result, Err(ikigai_core_04::Error::Denied(_))),
-        "{result:?}"
-    );
+    match run(&k, get("urn:secret:remote-api-key"), &granted()) {
+        Ok(rep) => panic!("the caller read the raw key: {:?}", text(&rep)),
+        Err(e) => assert!(matches!(e, Error::Denied(_)), "{e:?}"),
+    }
 }
