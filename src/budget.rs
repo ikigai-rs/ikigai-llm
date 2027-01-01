@@ -163,6 +163,12 @@ pub(super) struct Reservation<'a> {
     call_limit: u64,
 }
 
+#[derive(Default)]
+pub(super) struct Charge {
+    pub overrun: u64,
+    pub estimate: Option<u64>,
+}
+
 impl Reservation<'_> {
     // Settle against current spend, never a snapshot from before other calls.
     fn charge(&mut self, used: u64) -> u64 {
@@ -180,15 +186,13 @@ impl Reservation<'_> {
         self.charge(0);
     }
 
-    pub fn settle(mut self, usage: &Value) -> Result<u64> {
-        let used = reported(usage).ok_or_else(|| {
-            Error::Refused(
-                "LLM usage is missing or invalid. The estimate was charged. \
-                 Use a provider that reports total_tokens."
-                    .into(),
-            )
-        })?;
-        Ok(self.charge(used))
+    pub fn settle(mut self, usage: &Value) -> Charge {
+        // A successful generation cannot cost zero input plus output tokens.
+        let count = reported(usage).filter(|&n| n > 0);
+        Charge {
+            overrun: self.charge(count.unwrap_or(self.estimate)),
+            estimate: count.is_none().then_some(self.estimate),
+        }
     }
 
     pub fn failed(mut self, status: u16, body: &[u8]) {

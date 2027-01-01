@@ -13,6 +13,15 @@ use crate::optional_str;
 #[non_exhaustive]
 pub enum ToolCall {
     /// A function call and the ID to use in the corresponding tool message.
+    /// Match with `..` to allow future provider fields.
+    ///
+    /// ```compile_fail
+    /// use ikigai_llm::ToolCall;
+    /// fn inspect(call: ToolCall) {
+    ///     if let ToolCall::Function { id, function, provider_fields } = call {}
+    /// }
+    /// ```
+    #[non_exhaustive]
     Function {
         /// Provider's correlation ID.
         id: String,
@@ -25,7 +34,16 @@ pub enum ToolCall {
 }
 
 /// The model's proposed arguments remain a string even when they resemble JSON.
+/// Deserialize calls so future fields can be added without breaking callers.
+///
+/// ```compile_fail
+/// use ikigai_llm::FunctionCall;
+/// let call = FunctionCall {
+///     name: "lookup".into(), arguments: "{}".into(), provider_fields: Default::default()
+/// };
+/// ```
 #[derive(Debug, Deserialize, Serialize)]
+#[non_exhaustive]
 pub struct FunctionCall {
     /// Name proposed by the model.
     pub name: String,
@@ -362,29 +380,60 @@ pub(super) fn answer_calls(choice: &Value, json_face: bool) -> Result<Vec<ToolCa
 pub(super) fn reason(
     response: &crate::Reply,
     chat: &Chat<'_>,
+    model: &str,
     credentials: &[String],
     base_url: &str,
 ) -> String {
     use regex_lite::Regex;
     use std::sync::LazyLock;
 
+    // Credentials take precedence over model names and input echoes.
     static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"(?i)\b(?:[a-z]+://|www\.)\S+",
-            r"|\b(?:[\w-]+\.)+[\w-]+(?::\d+)?(?:/\S*)?",
-            r"|\b[\w-]+:\d+\S*|\[?[a-f0-9]*:[a-f0-9:]*:[a-f0-9:]+\]?\S*",
-            r"|\b(?:authorization|cookie|host|location|accept|referer|origin|apikey|[\w]+-[\w-]+)\s*[:=][^\r\n]*",
-            r"|\b(?:bearer\s+|sk-)[^\s,;]+",
+            r#"(?i)"(?:authorization|cookie|host|location|accept|referer|origin|apikey|[\w]+-[\w-]+)"\s*:\s*"(?:\\.|[^"\\])*""#,
+            r"|\b(?:authorization|cookie|host|location|accept|referer|origin|apikey|x-api-key)\s*[:=][^\r\n]*",
+            r"|\b(?:(?:basic|bearer)\s+|sk-)[^\s,;]+",
+            r"|[\w.+/=-]*(?:\*{2,}|•{2,}|…|\.{3,})[\w+/=-]+",
+            r"|[\w.+/=-]+(?:\*{2,}|•{2,})",
         ))
-        .expect("valid provider error patterns")
+        .expect("valid provider credential patterns")
+    });
+    static ADDRESS_OR_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)\b(?:[a-z]+://|www\.)\S+",
+            r"|\[?[a-f0-9]*:[a-f0-9:]*:[a-f0-9:]+\]?\S*",
+            // A tagged model can resemble a host and port or a custom header.
+            r#"|\b(?:[\w-]+/)*[\w.-]+:\d+[^\s"'),;]*"#,
+            r"|\b[\w]+-[\w-]+\s*[:=][^\r\n]*",
+            r"|\b(?:[\w-]+/)*(?:[\w-]+\.)+[\w-]+(?:/\S*)?",
+        ))
+        .expect("valid provider address patterns")
     });
     let mut detail = crate::error_detail(response, &[], credentials);
     if detail.starts_with("unrecognized error body") {
         return "Check the provider's model and tool requirements.".into();
     }
+    let names: Vec<_> = std::iter::once(model)
+        .chain(
+            chat.tools
+                .iter()
+                .flatten()
+                .filter_map(|tool| tool["function"]["name"].as_str()),
+        )
+        .collect();
     detail = SENSITIVE.replace_all(&detail, "[redacted]").into_owned();
+    detail = ADDRESS_OR_HEADER
+        .replace_all(&detail, |m: &regex_lite::Captures<'_>| {
+            let candidate = &m[0];
+            if names.contains(&candidate.trim_end_matches('.')) {
+                candidate.to_owned()
+            } else {
+                "[redacted]".to_owned()
+            }
+        })
+        .into_owned();
     if let Ok(url) = url::Url::parse(base_url) {
-        if let Some(host) = url.host_str() {
+        if let Some(host) = url.host_str().filter(|host| !names.contains(host)) {
             detail = detail.replace(host, "[redacted]");
         }
     }
@@ -393,12 +442,13 @@ pub(super) fn reason(
     // thousands of strings, so never rescan the entire error per string.
     // Look ahead by the needle length to cover echoes that cross the cut.
     const LIMIT: usize = 512;
+    const MIN_ECHO_CHARS: usize = 5;
     let end = detail
         .char_indices()
         .nth(LIMIT)
         .map_or(detail.len(), |(i, _)| i);
     let mut private = vec![false; end];
-    let mut mark = |needle: &str| {
+    let mut mark = |needle: &str, hide: bool| {
         if needle.is_empty() {
             return;
         }
@@ -410,7 +460,11 @@ pub(super) fn reason(
             if start >= end {
                 break;
             }
-            private[start..end.min(start + needle.len())].fill(true);
+            let stop = start + needle.len();
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            if !detail[..start].ends_with(word) && !detail[stop..].starts_with(word) {
+                private[start..end.min(stop)].fill(hide);
+            }
         }
     };
     let mut values: Vec<_> = chat
@@ -427,15 +481,18 @@ pub(super) fn reason(
                     .map(|(_, v)| v),
             ),
             Value::Array(items) => values.extend(items),
-            Value::String(text) => {
-                mark(text);
+            Value::String(text) if text.chars().nth(MIN_ECHO_CHARS - 1).is_some() => {
+                mark(text, true);
                 if text.contains(['"', '\\', '\n', '\r', '\t']) {
                     let escaped = serde_json::to_string(text).expect("a string serializes");
-                    mark(&escaped[1..escaped.len() - 1]);
+                    mark(&escaped[1..escaped.len() - 1], true);
                 }
             }
             _ => {}
         }
+    }
+    for name in names {
+        mark(name, false);
     }
     let mut safe = String::new();
     for (i, c) in detail[..end].char_indices() {

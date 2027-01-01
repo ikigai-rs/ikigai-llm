@@ -352,8 +352,11 @@ fn missing_usage_costs_only_the_estimate() {
         OpenAiConfig::ollama("model"),
         budget.clone(),
     )));
-    let err = ask(&kernel, ASK, &[("prompt", "one")]).unwrap_err();
-    assert!(matches!(err, Error::Refused(_)) && err.to_string().contains("usage"));
+    let answer: Value =
+        serde_json::from_slice(&ask(&kernel, ASK, &[("prompt", "one"), JSON]).unwrap()).unwrap();
+    assert_eq!(answer["text"], "ok");
+    assert_eq!(answer["estimated_charge_tokens"], budget.spent());
+    assert!(answer["usage"].is_null());
     assert!(budget.spent() > 1024 && budget.remaining() > 0);
     assert_eq!(budget.spent() + budget.remaining(), 2000);
     assert!(matches!(
@@ -896,4 +899,240 @@ fn provider_fields_cannot_override_a_call_or_inject_another_one() {
         ));
     }
     assert!(script.requests.lock().unwrap().is_empty());
+}
+
+fn check_reason(model: &str, sentence: &str, expected: &str) {
+    check_tool_reason(model, TOOLS, sentence, expected);
+}
+
+fn check_tool_reason(model: &str, tools: &str, sentence: &str, expected: &str) {
+    let script = response(400, json!({"error":{"message":sentence}}));
+    let mut config = OpenAiConfig::ollama("default");
+    config.api_key = Some("configuredSecret123".into());
+    let k = Kernel::new(Arc::new(space(script, config)));
+    let err = ask(
+        &k,
+        ASK,
+        &[
+            ("messages", HISTORY),
+            ("tools", tools),
+            ("model", model),
+            JSON,
+        ],
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.ends_with(&format!("llm backend returned 400: {expected}")),
+        "{err}"
+    );
+}
+
+#[test]
+fn short_inputs_and_offered_names_leave_the_reason_readable() {
+    let sentence = "model gemma does not support tools";
+    let tools = json!([{"type":"function","function":{"name":"model","parameters":{
+        "type":"object","properties":{"tool":{"enum":["a","e","gemma"]}},"required":["tool"]
+    }}}]);
+    check_tool_reason("gemma", &tools.to_string(), sentence, sentence);
+    let sentence = "a tool can use e";
+    check_tool_reason("gemma", &tools.to_string(), sentence, sentence);
+}
+
+#[test]
+fn echoes_are_cut_only_at_word_boundaries() {
+    check_tool_reason(
+        "gemma",
+        r#"[{"type":"function","function":{"name":"lookup","description":"history"}}]"#,
+        "history historybook éhistory history2 history.",
+        "[prompt] historybook éhistory history2 [prompt].",
+    );
+}
+
+#[test]
+fn requested_tagged_model_is_not_an_address() {
+    let sentence = "gemma:2b does not support tools";
+    check_reason("gemma:2b", sentence, sentence);
+    check_reason("gemma:2b", "Try gemma:2b.", "Try gemma:2b.");
+    for model in ["llama-3:8b", "qwen2.5:7b", "org/gpt-4.1-mini"] {
+        let sentence = format!("Model '{model}' cannot use tools.");
+        check_reason(model, &sentence, &sentence);
+    }
+}
+
+#[test]
+fn requested_dotted_model_is_not_an_address() {
+    check_reason(
+        "gpt-4.1-mini",
+        "gpt-4.1-mini does not support tools at example.org",
+        "gpt-4.1-mini does not support tools at [redacted]",
+    );
+}
+
+#[test]
+fn quoted_key_header_is_cut() {
+    check_reason("gemma", r#"{"x-api-key": "FAKEVALUE123"}"#, "{[redacted]}");
+}
+
+#[test]
+fn basic_credentials_are_cut() {
+    check_reason(
+        "gemma",
+        "Rejected Basic dXNlcjpwYXNz for this model",
+        "Rejected [redacted] for this model",
+    );
+}
+
+#[test]
+fn partly_masked_keys_are_cut() {
+    check_reason(
+        "gemma",
+        "Incorrect API key provided: proj-1234****abcd.",
+        "Incorrect API key provided: [redacted].",
+    );
+}
+
+#[test]
+fn bare_configured_key_is_cut_from_conversation_errors() {
+    check_reason(
+        "gemma",
+        "Rejected configuredSecret123 for this model",
+        "Rejected [credential] for this model",
+    );
+}
+
+#[test]
+fn metered_text_disables_streaming_on_the_body_path() {
+    let script = Script::new(json!({"content":"paid"}));
+    let (k, budget) = metered(script.clone(), 2000);
+    let request = Request::new(Verb::Source, Iri::parse(ASK).unwrap())
+        .with_arg("prompt", ArgRef::Inline(b"hello".to_vec()));
+    futures::executor::block_on(k.issue_body(request, &Capability::root())).unwrap();
+    assert_eq!(script.only_request()["stream"], false);
+    assert_eq!(budget.spent(), 7);
+}
+
+#[test]
+fn balance_is_rechecked_after_slow_model_lookup() {
+    use futures::{channel::oneshot, FutureExt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[derive(Default)]
+    struct SlowLookup {
+        lookups: Mutex<Vec<oneshot::Sender<()>>>,
+        completions: AtomicUsize,
+    }
+    #[async_trait]
+    impl HttpTransport for SlowLookup {
+        async fn send(&self, request: HttpRequest) -> Result<HttpResponse, String> {
+            let reply = if request.url.ends_with("/models") {
+                let (tx, rx) = oneshot::channel();
+                self.lookups.lock().unwrap().push(tx);
+                rx.await.unwrap();
+                json!({"data":[{"id":"tiny"}]})
+            } else {
+                self.completions.fetch_add(1, Ordering::SeqCst);
+                json!({"choices":[{"message":{"content":"ok"}}],"usage":{"total_tokens":110}})
+            };
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![],
+                body: reply.to_string().into_bytes().into(),
+            })
+        }
+    }
+    let script = Arc::new(SlowLookup::default());
+    let budget = Arc::new(TokenBudget::new(1000));
+    let k = Kernel::new(Arc::new(space_with_budget(
+        script.clone(),
+        OpenAiConfig::discovering("server", "http://localhost:11434/v1"),
+        budget.clone(),
+    )));
+    let cap = Capability::root();
+    // All calls have passed preflight before any one of them can reserve.
+    let calls: Vec<_> = (0..50)
+        .map(|_| {
+            let request = Request::new(Verb::Source, Iri::parse("urn:llm:server:ask").unwrap())
+                .with_arg("prompt", ArgRef::Inline(b"hi".to_vec()))
+                .with_arg("max_tokens", ArgRef::Inline(b"48".to_vec()));
+            let mut call = Box::pin(k.issue(request, &cap));
+            assert!(call.as_mut().now_or_never().is_none());
+            call
+        })
+        .collect();
+    let mut lookups = script.lookups.lock().unwrap();
+    assert_eq!(lookups.len(), calls.len());
+    for tx in lookups.drain(..) {
+        tx.send(()).unwrap();
+    }
+    drop(lookups);
+    let results = futures::executor::block_on(futures::future::join_all(calls));
+    assert_eq!(script.completions.load(Ordering::SeqCst), 9);
+    assert_eq!((budget.spent(), budget.remaining()), (990, 10));
+    assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 9);
+    assert_eq!(
+        results
+            .iter()
+            .filter(|r| matches!(r, Err(Error::OverBudget { .. })))
+            .count(),
+        41
+    );
+}
+
+#[test]
+fn limit_before_text_preserves_the_paid_conversation() {
+    let script = response(
+        200,
+        json!({"choices":[{"message":{"content":null,"reasoning":"thinking"},"finish_reason":"length"}],"usage":{"total_tokens":17}}),
+    );
+    let (k, budget) = metered(script, 5000);
+    let answer: Value =
+        serde_json::from_slice(&ask(&k, ASK, &[("messages", HISTORY), JSON]).unwrap()).unwrap();
+    assert_eq!(answer["text"], "");
+    assert_eq!(answer["finish_reason"], "length");
+    assert_eq!(
+        answer["provider_fields"]["message"]["reasoning"],
+        "thinking"
+    );
+    assert_eq!(answer["usage"]["total_tokens"], 17);
+    assert_eq!(budget.spent(), 17);
+    let err = ask(&k, ASK, &[("messages", HISTORY)]).unwrap_err();
+    assert!(
+        matches!(err, Error::Refused(ref s) if s == "The model stopped at its reply limit before producing any text. Increase max_tokens and try again."),
+        "{err}"
+    );
+    assert_eq!(budget.spent(), 34);
+    assert!(
+        matches!(ask(&k, ASK, &[("prompt","hi"), JSON]), Err(Error::Endpoint(s)) if s.contains("no choices[0].message.content"))
+    );
+}
+
+#[test]
+fn call_limit_alone_returns_the_estimated_answer() {
+    let script = response(200, json!({"choices":[{"message":{"content":"paid"}}]}));
+    let k = kernel(script, true);
+    let args = [("messages", HISTORY), ("token_limit", "2000")];
+    let answer: Value =
+        serde_json::from_slice(&ask(&k, ASK, &[args[0], args[1], JSON]).unwrap()).unwrap();
+    assert_eq!(answer["text"], "paid");
+    assert!(answer["estimated_charge_tokens"].as_u64().unwrap() > 1024);
+    assert_eq!(ask(&k, ASK, &args).unwrap(), b"paid");
+}
+
+#[test]
+fn zero_usage_cannot_make_text_free() {
+    let script = response(
+        200,
+        json!({"choices":[{"message":{"content":"paid"}}],"usage":{"total_tokens":0}}),
+    );
+    let (k, budget) = metered(script.clone(), 2000);
+    let answer: Value =
+        serde_json::from_slice(&ask(&k, ASK, &[("messages", HISTORY), JSON]).unwrap()).unwrap();
+    assert_eq!(answer["text"], "paid");
+    assert!(budget.spent() > 1024);
+    assert_eq!(answer["estimated_charge_tokens"], budget.spent());
+    assert!(matches!(
+        ask(&k, ASK, &[("messages", HISTORY)]),
+        Err(Error::OverBudget { .. })
+    ));
+    script.only_request();
 }

@@ -123,10 +123,19 @@ and tool history before the completion. Unknown support keeps the provider's
 existing discovery policy. The backend never retries without the definitions.
 Use `needs=tools` to select only providers with positive evidence of support.
 
+If a conversation stops with null content and a finish reason, the JSON
+answer keeps the reason, usage and provider fields and returns empty text.
+When the reply limit leaves no text, the plain-text refusal suggests
+increasing `max_tokens`.
+
 For conversation failures, the adapter keeps up to 512 Unicode characters
-of the provider's structured reason. It filters credentials, addresses,
-header lines and echoes of input text. It never forwards an HTML or plain
-text error page. Treat all provider text as untrusted.
+of the provider's structured reason. It filters credentials, addresses and
+header lines. It replaces echoed input strings with `[prompt]` only at word
+boundaries and only from five Unicode characters up. This keeps short
+argument names such as `tool` and single letters from obscuring ordinary
+words. The requested model and offered function names stay readable.
+Short inputs can appear in the reason. The adapter never forwards an HTML
+or plain text error page. Treat all provider text as untrusted.
 
 ### Limiting token spend
 
@@ -171,8 +180,13 @@ calls hold. Metered calls buffer the reply and skip automatic model retries.
   or an HTTP 4xx releases the full hold. A 429 remains `RetryAfter`.
 - A timeout after dispatch, a dropped connection, an unknown transport
   error, cancellation, a 5xx or an unreadable answer can mean the provider
-  did work. Without valid usage, the host charges the estimate. A successful
-  response with missing or invalid usage returns `Refused` and costs the estimate.
+  did work. Without valid usage, the host charges the estimate.
+
+A metered answer with missing, invalid or zero usage still reaches you.
+The host charges the estimate against the run before the next ask. JSON
+keeps the original `usage` (null if absent) and adds `estimated_charge_tokens`
+with the amount charged, even when only `token_limit` was set. Plain text
+returns the answer without a charge field.
 
 When usage exceeds the limit, you still receive the paid answer. JSON adds
 `over_budget_tokens` with the excess. Plain text appends a sentence with

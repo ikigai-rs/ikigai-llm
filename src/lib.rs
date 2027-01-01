@@ -1017,6 +1017,7 @@ impl OpenAiBackend {
                 _ => chat::reason(
                     &response,
                     &chat,
+                    &answered_by,
                     &provider_credentials(&self.config, &headers),
                     &self.config.base_url,
                 ),
@@ -1043,10 +1044,9 @@ impl OpenAiBackend {
         let response = receive(response).await?;
         let parsed: Value = serde_json::from_slice(&response.body)
             .map_err(|e| Error::Endpoint(format!("llm: response was not JSON: {e}")))?;
-        let overrun = match reservation {
-            Some(hold) => hold.settle(&parsed["usage"])?,
-            None => 0,
-        };
+        let budget::Charge { overrun, estimate } = reservation
+            .map(|hold| hold.settle(&parsed["usage"]))
+            .unwrap_or_default();
         let choice = &parsed["choices"][0];
         let conversation = chat.prompt.is_none() || chat.tools.is_some();
         let calls = if conversation {
@@ -1057,9 +1057,23 @@ impl OpenAiBackend {
         let refusal = choice["message"]["refusal"]
             .as_str()
             .filter(|_| conversation);
-        let text = match &choice["message"]["content"] {
-            Value::String(text) => text.as_str(),
-            Value::Null if !calls.is_empty() || refusal.is_some() => "",
+        let finish = choice["finish_reason"].as_str();
+        let text = match choice["message"].get("content") {
+            Some(Value::String(text)) => text.as_str(),
+            None | Some(Value::Null) if !calls.is_empty() || refusal.is_some() => "",
+            Some(Value::Null) if conversation && finish.is_some_and(|s| !s.is_empty()) => {
+                if face != "application/json" {
+                    let advice = if finish == Some("length") {
+                        "The model stopped at its reply limit before producing any text. \
+                         Increase max_tokens and try again."
+                    } else {
+                        "The model stopped before producing any text. \
+                         Use as=application/json to see the finish reason."
+                    };
+                    return Err(Error::Refused(advice.into()));
+                }
+                ""
+            }
             _ => {
                 return Err(Error::Endpoint(
                     "llm: no choices[0].message.content in response".to_string(),
@@ -1073,7 +1087,7 @@ impl OpenAiBackend {
             let mut envelope = json!({
                 "text": text,
                 "model": parsed["model"].as_str().unwrap_or(answered_by.as_str()),
-                "finish_reason": choice["finish_reason"].as_str(),
+                "finish_reason": finish,
                 "usage": parsed.get("usage").cloned().unwrap_or(Value::Null),
             });
             if conversation {
@@ -1081,6 +1095,9 @@ impl OpenAiBackend {
                 if let Some(reason) = refusal {
                     envelope["refusal"] = json!(reason);
                 }
+            }
+            if let Some(tokens) = estimate {
+                envelope["estimated_charge_tokens"] = json!(tokens);
             }
             if overrun > 0 {
                 envelope["over_budget_tokens"] = json!(overrun);
