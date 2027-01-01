@@ -53,11 +53,18 @@ is sent, never answered with something else.
 
 ### Conversations and tools
 
-Supply `messages` as a nonempty JSON array instead of `prompt`, piped `content`
-and `system`. Put any system instructions in the history. The facade forwards
-the messages in order. Both the facade and the provider endpoint accept the
-same arguments. For example, these are the JSON values of two separate inline
-arguments on an ask with `as=application/json`.
+The engine sends positional and piped text to `prompt`. A single prompt
+without tools keeps its original answer, including when a model proposes
+unsolicited calls.
+
+For a conversation, supply `messages` as a nonempty JSON array and put any
+system instructions in the history. Both ask endpoints forward the messages
+in order. Send at most **256 messages** and **64 tool definitions**. Their
+inline JSON arguments together can use up to **2,097,152 UTF-8 bytes**,
+including whitespace. When offering tools with a prompt, count the prompt
+and system text toward the same byte limit.
+
+Here are two inline arguments for an ask with `as=application/json`.
 
 `messages`
 
@@ -76,8 +83,10 @@ arguments on an ask with `as=application/json`.
 
 You can also supply tools with a single prompt. Use the JSON face whenever
 you offer functions. A reply can contain both text and an ordered list of
-calls. A call-only answer has empty text. Answers without calls retain the
-existing envelope.
+calls. A call-only answer has empty text. A model refusal appears in
+`refusal`. On the text face, a buffered refusal without content returns the
+refusal text. A conversation that receives calls on the text face asks you
+to use JSON so you can see them.
 
 ```json
 {
@@ -98,11 +107,26 @@ the answer text or null for a call-only turn. Append each result as a
 `tool` message with matching `tool_call_id` and string `content`.
 Even JSON inside that string stays text.
 
-All providers here use the OpenAI-compatible chat API. A declared or
-discovered `tools: false` refuses a tool request. Unknown support keeps
-the provider's existing discovery policy. The backend forwards the full
-definitions and never retries without them. Use `needs=tools` to select
-only providers with positive evidence of support.
+Copy the answer's `provider_fields` onto that assistant message when present.
+Keep each call and its nested function intact, including their own
+`provider_fields`. The adapter restores the original provider fields on
+the message (from `provider_fields.message`), call and function. For example,
+a model's `reasoning` field returns as `provider_fields.message.reasoning`
+and goes back as `reasoning`. Response and choice metadata stay in the answer
+under `provider_fields.response`, `provider_fields.choice` and
+`provider_fields.other_choices`. They have no place in a history message.
+Extensions cannot replace a call ID, arguments or other standard fields.
+
+All providers here use the OpenAI-compatible chat API. A declared `tools`
+setting takes precedence over discovery. A false setting refuses definitions
+and tool history before the completion. Unknown support keeps the provider's
+existing discovery policy. The backend never retries without the definitions.
+Use `needs=tools` to select only providers with positive evidence of support.
+
+For conversation failures, the adapter keeps up to 512 Unicode characters
+of the provider's structured reason. It filters credentials, addresses,
+header lines and echoes of input text. It never forwards an HTML or plain
+text error page. Treat all provider text as untrusted.
 
 ### Limiting token spend
 
@@ -124,19 +148,38 @@ can lower the host limit. Omitting it leaves the host limit in force.
 The usual `space` and `space_with_secrets` mounts remain unmetered unless
 the caller supplies this argument.
 
-The backend refuses an exhausted balance or a `max_tokens` larger than
-the available tokens before sending the completion. If omitted, the output
-limit defaults to the available amount on metered calls. Input cost is
-unknown before generation. A provider can therefore exceed the allowance
-on the last call. The host counts the full `usage.total_tokens` (or the
-sum of `prompt_tokens` and `completion_tokens`), refuses the overrun with
-`OverBudget` and reports how many tokens were left. This requires trustworthy
-usage reports and cannot guarantee a maximum invoice.
+Each metered ask holds an input estimate plus the reply limit. Set the
+reply limit with `max_tokens`. If omitted, it defaults to **1,024** on a
+metered ask. The host can change this with
+`TokenBudget::with_default_max_tokens` before sharing the budget.
 
-Metered asks buffer the reply and hold the entire balance until settlement.
-A concurrent ask sees zero available. Cancellation, unreadable usage or
-a failed dispatch without usage leaves the hold in place. Check the provider's
-records before allocating more. Metered calls skip automatic model retries.
+The input estimate counts one token per UTF-8 byte of the compact JSON
+messages and tools arrays, including escaping, plus 16 tokens per message,
+16 per tool definition and 16 per request for formatting. This deliberately
+high estimate can refuse a call that a model's tokenizer would allow.
+Provider templates and hidden input can also cost more than the estimate.
+
+Calls can run together when their estimates fit. If an estimate exceeds
+the available allowance, the ask returns `OverBudget` before sending the
+completion. It reports how many tokens are available and how many other
+calls hold. Metered calls buffer the reply and skip automatic model retries.
+
+- With valid usage, the host charges `usage.total_tokens` or the sum of
+  `prompt_tokens` and `completion_tokens`, even on an error. It releases the
+  unused part of the hold.
+- Without usage, a refused connection, a recognized name resolution failure
+  or an HTTP 4xx releases the full hold. A 429 remains `RetryAfter`.
+- A timeout after dispatch, a dropped connection, an unknown transport
+  error, cancellation, a 5xx or an unreadable answer can mean the provider
+  did work. Without valid usage, the host charges the estimate. A successful
+  response with missing or invalid usage returns `Refused` and costs the estimate.
+
+When usage exceeds the limit, you still receive the paid answer. JSON adds
+`over_budget_tokens` with the excess. Plain text appends a sentence with
+the excess. Once the run's allocation is spent, the next ask returns
+`OverBudget`. A lower per-call limit applies only to that ask. The meter
+relies on trustworthy usage reports and cannot guarantee a maximum invoice.
+
 This in-memory meter covers asks only. Hosts must isolate runs and control
 access to other inference routes. Durable delegated allocations and pricing
 are separate work described in [Budgets at the LLM door](docs/budgets.md).

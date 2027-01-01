@@ -47,9 +47,8 @@
 //! every action fires against the stub. BODIES probes deterministic answers;
 //! live answers remain explicitly unprobed with the suite's volatility reason. `REQUIRED`
 //! checks selection without `needs` and embeddings without each required input.
-//! Asks accept alternative inputs. The missing-input refusal is exercised in
-//! `tests/conversations.rs`. One per-check waiver, the same in
-//! every full walk: `CACHEABLE` for `llm-config`, whose golden thread is the
+//! Each ask must accept either prompt or messages alone and refuse both or neither.
+//! One per-check waiver, the same in every full walk: `CACHEABLE` for `llm-config`, whose golden thread is the
 //! registry thread `urn:llm:config` — its own name. Since conformance 0.5.0 a
 //! Source-only endpoint whose only thread is its own name is reported as caching
 //! state it never named, and the check cannot tell that from a name something
@@ -451,12 +450,14 @@ fn kernel(registry: Registry) -> Kernel {
 /// passed in — so it is declared **host-named** and claims no name (ledger
 /// #987). `llm-config`'s `CACHEABLE` is waived with [`CONFIG_THREAD_IS_ITS_OWN_NAME`].
 fn walk(suite: Suite, registry: Registry) -> Report {
-    // Neither prompt nor messages alone is mandatory. Pick one for RESOLVES.
-    let mut suite = suite.fixture(Fixture::new("llm-ask", Verb::Source).arg("prompt", PROMPT));
+    // RESOLVES exercises messages. REQUIRED supplies a sample prompt alone,
+    // then checks that neither input and both inputs are refused.
+    const MESSAGES: &str = r#"[{"role":"user","content":"hello"}]"#;
+    let mut suite = suite.fixture(Fixture::new("llm-ask", Verb::Source).arg("messages", MESSAGES));
     for provider in &registry.providers {
         suite = suite.fixture(
             Fixture::new(format!("llm-{}-ask", provider.provider), Verb::Source)
-                .arg("prompt", PROMPT),
+                .arg("messages", MESSAGES),
         );
     }
     let space = space(registry);
@@ -477,7 +478,7 @@ fn walk(suite: Suite, registry: Registry) -> Report {
 
 /// The suite for this module: `llm-select` needs a `needs=` the grammar
 /// admits (the suite's `x` is a grammar error, PENDING #7/#33). The
-/// ask fixtures choose prompt from the alternatives. Selection also
+/// ask fixtures choose messages from the alternatives. Selection also
 /// needs the concrete stub host grant: BODIES retains this caller for its bounded
 /// collect, whereas a root probe synthesizes only the declared net requirement
 /// (`urn:cap:net:*`), which does not grant access to a particular backend host.
@@ -570,7 +571,7 @@ fn assert_shape(report: &Report, providers: usize, embedders: usize, live: &[&st
 }
 
 /// The stub saw only the routes this module speaks, and each `ask` reached it
-/// exactly once per action — the facade's and the backend's — because an
+/// twice per action (once per valid input) — the facade's and the backend's — because an
 /// answer is never served from cache.
 fn assert_stub_footprint(stub: &Stub, asks: usize) {
     for r in stub.received() {
@@ -591,7 +592,7 @@ fn assert_stub_footprint(stub: &Stub, asks: usize) {
     assert_eq!(
         stub.hits("/v1/chat/completions"),
         asks,
-        "one ask per action"
+        "only valid alternatives and explicit origin probes reach the stub"
     );
 }
 
@@ -624,7 +625,7 @@ fn conforms_without_discovery() {
         ["llm-models", "llm-select", "llm-ollama-model"],
         "{report}"
     );
-    assert_stub_footprint(&stub, 2);
+    assert_stub_footprint(&stub, 4);
     assert_eq!(stub.hits("/api/show"), 0, "nothing opted into discovery");
 }
 
@@ -660,8 +661,8 @@ fn conforms() {
         ["llm-ollama-model", "llm-ollama-embed", "llm-embed"],
         "{report}"
     );
-    // One ask per action, and one per `fails_under` probe.
-    assert_stub_footprint(&stub, 2 + ORIGIN_PROBES);
+    // Two valid asks per action, and one per `fails_under` probe.
+    assert_stub_footprint(&stub, 4 + ORIGIN_PROBES);
     assert_origin_failures(&report);
 }
 
@@ -677,15 +678,11 @@ fn origin_failures(suite: Suite) -> Suite {
         .fold(suite, |suite, id| {
             suite
                 .fails_under(
-                    Fixture::new(id, Verb::Source)
-                        .arg("prompt", PROMPT)
-                        .arg("model", LIMITED_MODEL),
+                    Fixture::new(id, Verb::Source).arg("model", LIMITED_MODEL),
                     FailureClass::RetryAfter,
                 )
                 .fails_under(
-                    Fixture::new(id, Verb::Source)
-                        .arg("prompt", PROMPT)
-                        .arg("model", LOCKED_MODEL),
+                    Fixture::new(id, Verb::Source).arg("model", LOCKED_MODEL),
                     FailureClass::Refused,
                 )
         })
@@ -733,7 +730,7 @@ fn conforms_with_a_discovering_provider() {
         ["llm-ollama-embed", "llm-embed"],
         "{report}"
     );
-    assert_stub_footprint(&stub, 3);
+    assert_stub_footprint(&stub, 6);
 }
 
 /// `ik:batchAt` is emitted only when a provider declares a load shape, so
@@ -1150,6 +1147,13 @@ fn the_manifold_states_the_contract() {
                 input.class.as_deref().is_some_and(|c| c.contains(':')),
                 "{iri}: input `{}` has a class",
                 input.name
+            );
+        }
+        if iri.ends_with(":ask") {
+            assert_eq!(
+                spec.groups,
+                [ikigai_core::InputGroup::exactly_one(["prompt", "messages"]).pipe("prompt")],
+                "{iri}"
             );
         }
         let required: Vec<&str> = spec

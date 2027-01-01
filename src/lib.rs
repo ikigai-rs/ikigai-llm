@@ -31,8 +31,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use ikigai_core::{
-    ArgSpec, Body, Description, Endpoint, EndpointSpace, Error, Exact, FailureClass, Invocation,
-    Iri, ReprType, Representation, Request, Result, Verb,
+    ArgSpec, Body, Description, Endpoint, EndpointSpace, Error, Exact, FailureClass, InputGroup,
+    Invocation, Iri, ReprType, Representation, Request, Result, Verb,
 };
 use ikigai_http::{HttpRequest, HttpResponse, HttpTransport, Method, DEFAULT_MAX_RESPONSE_BYTES};
 use serde::Deserialize;
@@ -744,17 +744,15 @@ impl AskFacade {
         let provider = if let Some(name) = provider {
             name.to_string()
         } else if let Some(needs) = needs {
-            budget::check(inv, self.budget.as_deref())?;
+            let chat = chat::Chat::read(
+                inv,
+                requested_face(inv, &TEXT_OR_JSON)? == "application/json",
+            )?;
+            budget::Plan::read(inv, &chat, self.budget.as_deref())?;
             parse_needs(needs)?;
             let (effective, _) = effective_registry(&self.registry, &self.transport, inv).await;
             let selected = select_reachable(inv, &effective, needs, "urn:llm:ask")?;
-            if selected.caps.tools == Some(false)
-                && chat::Chat::read(
-                    inv,
-                    requested_face(inv, &TEXT_OR_JSON)? == "application/json",
-                )?
-                .uses_tools
-            {
+            if selected.caps.tools == Some(false) && chat.uses_tools {
                 return Err(chat::unsupported(&selected.provider));
             }
             selected.provider.clone()
@@ -900,8 +898,8 @@ impl OpenAiBackend {
         if chat.uses_tools && self.config.caps.tools == Some(false) {
             return Err(chat::unsupported(&self.config.provider));
         }
-        let (limit, max_tokens) = budget::check(inv, self.budget.as_deref())?;
-        let metered = limit.is_some() || self.budget.is_some();
+        let plan = budget::Plan::read(inv, &chat, self.budget.as_deref())?;
+        let metered = plan.metered();
         let named_model = optional_str(inv, "model")?;
         let temperature = optional_str(inv, "temperature")?
             .map(parse_temperature)
@@ -923,7 +921,10 @@ impl OpenAiBackend {
                 .await?
             }
         };
-        if chat.uses_tools && advertised.and_then(|caps| caps.tools) == Some(false) {
+        if chat.uses_tools
+            && self.config.caps.tools.is_none()
+            && advertised.and_then(|caps| caps.tools) == Some(false)
+        {
             return Err(chat::unsupported(&self.config.provider));
         }
         let mut payload = json!({ "model": model, "messages": chat.messages, "stream": streaming });
@@ -933,26 +934,31 @@ impl OpenAiBackend {
         if let Some(t) = temperature {
             payload["temperature"] = json!(t);
         }
-        if let Some(m) = max_tokens {
+        if let Some(m) = plan.max_tokens {
             payload["max_tokens"] = json!(m);
         }
 
         let headers = provider_headers(inv, &self.config, true).await?;
-        let reservation = if metered {
-            let hold = budget::Reservation::reserve(self.budget.as_deref(), limit, max_tokens)?;
-            payload["max_tokens"] = json!(max_tokens.unwrap_or(hold.limit));
-            Some(hold)
-        } else {
-            None
-        };
-        let mut response = post_response(self.transport.as_ref(), &url, &headers, &payload).await?;
+        let reservation = plan.reserve()?;
+        let mut response =
+            match post_response(self.transport.as_ref(), &url, &headers, &payload).await {
+                Ok(response) => response,
+                Err(error) => {
+                    if budget::never_connected(&error, &url) {
+                        if let Some(hold) = reservation {
+                            hold.refund();
+                        }
+                    }
+                    return Err(error);
+                }
+            };
         let mut answered_by = model;
 
         // The configured DEFAULT model may not exist on this machine's server
         // (the demo moved hosts, the model was never pulled). A request that
         // names `model=` explicitly errors honestly — never substitute — but a
         // defaulted one resolves against what IS installed and retries once.
-        // A metered attempt without usage cannot fund an automatic retry.
+        // Each metered ask authorizes only one completion attempt.
         if response.status == 404 && named_model.is_none() && !metered {
             // Smallest model the server SAYS can chat. A substitution the caller
             // did not ask for needs evidence: an embedder may sort first
@@ -996,11 +1002,7 @@ impl OpenAiBackend {
         if response.status >= 400 {
             let response = receive(response).await?;
             if let Some(hold) = reservation {
-                if let Ok(body) = serde_json::from_slice::<Value>(&response.body) {
-                    if let Some(usage) = body.get("usage") {
-                        hold.settle(usage)?;
-                    }
-                }
+                hold.failed(response.status, &response.body);
             }
             let detail = match chat.prompt {
                 Some(prompt) if chat.tools.is_none() => {
@@ -1012,9 +1014,12 @@ impl OpenAiBackend {
                         &provider_credentials(&self.config, &headers),
                     )
                 }
-                _ => "Check the provider's message and tool requirements. \
-                      Response details withheld to protect conversation data."
-                    .into(),
+                _ => chat::reason(
+                    &response,
+                    &chat,
+                    &provider_credentials(&self.config, &headers),
+                    &self.config.base_url,
+                ),
             };
             return Err(status_failure(
                 inv,
@@ -1038,14 +1043,23 @@ impl OpenAiBackend {
         let response = receive(response).await?;
         let parsed: Value = serde_json::from_slice(&response.body)
             .map_err(|e| Error::Endpoint(format!("llm: response was not JSON: {e}")))?;
-        if let Some(hold) = reservation {
-            hold.settle(&parsed["usage"])?;
-        }
+        let overrun = match reservation {
+            Some(hold) => hold.settle(&parsed["usage"])?,
+            None => 0,
+        };
         let choice = &parsed["choices"][0];
-        let calls = chat::answer_calls(choice, face == "application/json")?;
+        let conversation = chat.prompt.is_none() || chat.tools.is_some();
+        let calls = if conversation {
+            chat::answer_calls(choice, face == "application/json")?
+        } else {
+            Vec::new()
+        };
+        let refusal = choice["message"]["refusal"]
+            .as_str()
+            .filter(|_| conversation);
         let text = match &choice["message"]["content"] {
             Value::String(text) => text.as_str(),
-            Value::Null if !calls.is_empty() => "",
+            Value::Null if !calls.is_empty() || refusal.is_some() => "",
             _ => {
                 return Err(Error::Endpoint(
                     "llm: no choices[0].message.content in response".to_string(),
@@ -1062,6 +1076,15 @@ impl OpenAiBackend {
                 "finish_reason": choice["finish_reason"].as_str(),
                 "usage": parsed.get("usage").cloned().unwrap_or(Value::Null),
             });
+            if conversation {
+                chat::add_fields(&mut envelope, &parsed);
+                if let Some(reason) = refusal {
+                    envelope["refusal"] = json!(reason);
+                }
+            }
+            if overrun > 0 {
+                envelope["over_budget_tokens"] = json!(overrun);
+            }
             if !calls.is_empty() {
                 envelope["tool_calls"] = json!(calls);
             }
@@ -1071,9 +1094,20 @@ impl OpenAiBackend {
             )
             .into_body())
         } else {
+            let text = if text.is_empty() {
+                refusal.unwrap_or(text)
+            } else {
+                text
+            };
             Ok(Representation::new(
                 ReprType::new("text/plain").with_param("charset", "utf-8"),
-                text.as_bytes().to_vec(),
+                if overrun > 0 {
+                    let unit = if overrun == 1 { "token" } else { "tokens" };
+                    format!("{text}\n\nThe token limit was exceeded by {overrun} {unit}.")
+                        .into_bytes()
+                } else {
+                    text.as_bytes().to_vec()
+                },
             )
             .into_body())
         }
@@ -1311,6 +1345,7 @@ fn ask_description(id: &str, summary: &str) -> Description {
     let description = Description::new(id)
         .summary(summary)
         .verb(Verb::Source)
+        .group(InputGroup::exactly_one(["prompt", "messages"]).pipe("prompt"))
         .input(
             ArgSpec::new("prompt")
                 .summary("supply prompt, piped content or messages")
@@ -1385,7 +1420,8 @@ fn ask_description(id: &str, summary: &str) -> Description {
 ///   503 without a delay, a 408 or 504, or a completion stream ending before `[DONE]`;
 /// - `retry-after`: a 429, or a 503 carrying `Retry-After`;
 /// - `over-budget`: a 413, 414 or 431 (the prompt was too large for the server), a
-///   buffered answer over [`DEFAULT_MAX_RESPONSE_BYTES`] (see [`receive`]), a live
+///   token estimate above the available allowance, a buffered answer over
+///   [`DEFAULT_MAX_RESPONSE_BYTES`] (see [`receive`]), a live
 ///   event over its framing limit, collection past the run's byte pool, or a live
 ///   body past its run's deadline;
 /// - `refused`: a 401 or 403 (the server refused the configured key), or a refusal delta;

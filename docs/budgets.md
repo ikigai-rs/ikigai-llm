@@ -5,6 +5,8 @@ this change. The organizational-grants graph in the item is the design input,
 not a verified description of another repository. All behavior below is proposed
 unless explicitly labeled as existing. Decisions for Brian appear at the end.
 
+The in-memory `TokenBudget` limits asks within one run, while this proposal covers durable allocations shared and delegated across runs.
+
 ## Problem and reproduced baseline
 
 A team must be able to give agents parts of its LLM allowance without creating
