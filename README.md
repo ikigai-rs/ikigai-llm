@@ -16,7 +16,7 @@ addressable (`urn:llm:<provider>:ask`).
   **named** model, over Ollama's `/api/embed`; the answer names the model and its
   digest. See [Embeddings](#embeddings-urnllmembed).
 
-Single-turn, `urn:cap:net`-gated; text completions support streaming bodies. The gate judges
+Asks require `urn:cap:net`. Unmetered text completions support streaming bodies. The gate judges
 host, **port** and path exactly as `ikigai-http`'s own endpoints do: a grant on
 `urn:cap:net:localhost:8000` reaches the MLX server on 8000 and not Ollama on
 11434, and a deny on one port refuses only that port. Generation is
@@ -33,8 +33,8 @@ it, one set of doors per configured provider, so it claims no
 `urn:iki:space:llm` name and the host names the instance if it wants one.
 
 ### Inputs
-`prompt` (or piped `content`) · `model` · `system` · `temperature` · `max_tokens`
-· `as` (`application/json` for a `{text, model, usage}` envelope; default
+`prompt` (or piped `content`) with optional `system`, or `messages` · `tools` · `model` · `temperature` · `max_tokens` · `token_limit`
+· `as` (`application/json` for a `{text, model, finish_reason, usage}` envelope with optional `tool_calls`; default
 `text/plain`) · `provider` and `needs` (facade only).
 
 An optional input is either absent or used: one supplied in a form the endpoint
@@ -51,9 +51,99 @@ charset=utf-8` is the JSON face, and a face the endpoint does not declare
 (`application/ld+json`, `text/turtle` on an ask) is refused before any request
 is sent, never answered with something else.
 
+### Conversations and tools
+
+Supply `messages` as a nonempty JSON array instead of `prompt`, piped `content`
+and `system`. Put any system instructions in the history. The facade forwards
+the messages in order. Both the facade and the provider endpoint accept the
+same arguments. For example, these are the JSON values of two separate inline
+arguments on an ask with `as=application/json`.
+
+`messages`
+
+```json
+[
+  {"role":"system","content":"Answer in one sentence."},
+  {"role":"user","content":"When does the library close?"}
+]
+```
+
+`tools`
+
+```json
+[{"type":"function","function":{"name":"hours","parameters":{"type":"object"}}}]
+```
+
+You can also supply tools with a single prompt. Use the JSON face whenever
+you offer functions. A reply can contain both text and an ordered list of
+calls. A call-only answer has empty text. Answers without calls retain the
+existing envelope.
+
+```json
+{
+  "text": "",
+  "model": "example",
+  "finish_reason": "tool_calls",
+  "usage": {"total_tokens": 42},
+  "tool_calls": [
+    {"id":"a","type":"function","function":{"name":"hours","arguments":"{}"}}
+  ]
+}
+```
+
+The facade never executes a call. The caller must validate the name and
+argument string and ask the kernel under its own grant. Append an
+`assistant` message with the returned `tool_calls` and `content` set to
+the answer text or null for a call-only turn. Append each result as a
+`tool` message with matching `tool_call_id` and string `content`.
+Even JSON inside that string stays text.
+
+All providers here use the OpenAI-compatible chat API. A declared or
+discovered `tools: false` refuses a tool request. Unknown support keeps
+the provider's existing discovery policy. The backend forwards the full
+definitions and never retries without them. Use `needs=tools` to select
+only providers with positive evidence of support.
+
+### Limiting token spend
+
+For a series of asks, the host mounts one budget per run and keeps a handle
+to read its balance. Every provider in the space shares that allocation.
+Direct and routed asks each pay once.
+
+```rust
+use ikigai_llm::{space_with_budget, TokenBudget};
+use std::sync::Arc;
+
+let budget = Arc::new(TokenBudget::new(10_000));
+let endpoints = space_with_budget(transport, registry, budget.clone());
+// After a call, read budget.spent() and budget.remaining().
+```
+
+For one ask, `token_limit` sets a ceiling on input plus output tokens. It
+can lower the host limit. Omitting it leaves the host limit in force.
+The usual `space` and `space_with_secrets` mounts remain unmetered unless
+the caller supplies this argument.
+
+The backend refuses an exhausted balance or a `max_tokens` larger than
+the available tokens before sending the completion. If omitted, the output
+limit defaults to the available amount on metered calls. Input cost is
+unknown before generation. A provider can therefore exceed the allowance
+on the last call. The host counts the full `usage.total_tokens` (or the
+sum of `prompt_tokens` and `completion_tokens`), refuses the overrun with
+`OverBudget` and reports how many tokens were left. This requires trustworthy
+usage reports and cannot guarantee a maximum invoice.
+
+Metered asks buffer the reply and hold the entire balance until settlement.
+A concurrent ask sees zero available. Cancellation, unreadable usage or
+a failed dispatch without usage leaves the hold in place. Check the provider's
+records before allocating more. Metered calls skip automatic model retries.
+This in-memory meter covers asks only. Hosts must isolate runs and control
+access to other inference routes. Durable delegated allocations and pricing
+are separate work described in [Budgets at the LLM door](docs/budgets.md).
+
 ### Streaming completions
 
-`Kernel::issue_body` returns text completions as `Body::Once`, forwarding tokens
+`Kernel::issue_body` returns unmetered text completions as `Body::Once`, forwarding tokens
 as the server sends them. Both Ollama and mlx-lm use their OpenAI-compatible
 `/v1/chat/completions` API with `stream: true`. Dropping the body cancels further
 reads. A provider must send `[DONE]`: EOF or a dropped connection before it is

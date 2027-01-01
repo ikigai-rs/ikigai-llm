@@ -13,14 +13,15 @@
 //! rewrite. A good `AskFacade` is a candidate to generalize into the declarative
 //! overlay primitive later.
 //!
-//! ## Slice 0
+//! ## Chat completions
 //! A single **OpenAI-compatible chat backend** over REST. That one shape covers
 //! Ollama, vLLM, `llama.cpp`'s server, `mlx_lm.server`, and LM Studio — they
 //! differ only in `base_url`, `default_model`, and whether a key is needed. The
 //! facade already dispatches by provider, so more backends slot in behind the
-//! same front grammar without changing it. Single-turn, `urn:cap:net`-gated.
-//! The text body path streams OpenAI-compatible SSE deltas as a one-shot body;
-//! bytes callers collect under the run's budget. The JSON envelope stays buffered.
+//! same front grammar without changing it. Conversations and single prompts are `urn:cap:net`-gated.
+//! Tool calls are returned as data. Hosts can mount a [`TokenBudget`] per run.
+//! Unmetered text bodies stream OpenAI-compatible SSE deltas. Bytes callers
+//! collect under the run's byte budget. JSON and metered replies stay buffered.
 //! Generation is non-deterministic, so results
 //! are uncacheable by default (deterministic caching is a later slice).
 
@@ -37,9 +38,13 @@ use ikigai_http::{HttpRequest, HttpResponse, HttpTransport, Method, DEFAULT_MAX_
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+mod budget;
+mod chat;
 mod embed;
 mod streaming;
 
+pub use budget::TokenBudget;
+pub use chat::{FunctionCall, ToolCall};
 pub use embed::{EmbedBackend, EmbedFacade};
 
 /// The capability every backend call requires — reaching a server, even on
@@ -102,6 +107,7 @@ const CONFIG_THREAD: &str = "urn:llm:config";
 /// a double; a token budget is a positive integer.
 const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
 const XSD_DOUBLE: &str = "http://www.w3.org/2001/XMLSchema#double";
+const XSD_NON_NEGATIVE_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#nonNegativeInteger";
 const XSD_POSITIVE_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#positiveInteger";
 
 /// A backend's capability profile — the traits selection reasons over. Facts
@@ -603,11 +609,34 @@ impl From<OpenAiConfig> for Registry {
 /// needs a [`SecretReader`] too: mount with [`space_with_secrets`], or set
 /// [`OpenAiConfig::secrets`] on the provider.
 pub fn space(transport: Arc<dyn HttpTransport>, registry: impl Into<Registry>) -> EndpointSpace {
-    let registry = registry.into();
+    build_space(transport, registry.into(), None)
+}
+
+/// Mount a host-owned token ceiling over every ask in the registry. Cloning
+/// the Arc shares its balance across providers and direct or routed calls.
+/// Metered answers are buffered so dropping a stream cannot evade accounting.
+/// Configure [`OpenAiConfig::secrets`] on providers that need a secret reader.
+pub fn space_with_budget(
+    transport: Arc<dyn HttpTransport>,
+    registry: impl Into<Registry>,
+    budget: Arc<TokenBudget>,
+) -> EndpointSpace {
+    build_space(transport, registry.into(), Some(budget))
+}
+
+fn build_space(
+    transport: Arc<dyn HttpTransport>,
+    registry: Registry,
+    budget: Option<Arc<TokenBudget>>,
+) -> EndpointSpace {
     let mut space = EndpointSpace::new()
         .bind(
             Exact::new("urn:llm:ask"),
-            AskFacade::new(registry.clone(), Arc::clone(&transport)),
+            AskFacade {
+                registry: registry.clone(),
+                transport: transport.clone(),
+                budget: budget.clone(),
+            },
         )
         .bind(
             Exact::new("urn:llm:config"),
@@ -625,7 +654,10 @@ pub fn space(transport: Arc<dyn HttpTransport>, registry: impl Into<Registry>) -
         space = space
             .bind(
                 Exact::new(format!("urn:llm:{}:ask", provider.provider)),
-                OpenAiBackend::new(provider.clone(), Arc::clone(&transport)),
+                OpenAiBackend {
+                    budget: budget.clone(),
+                    ..OpenAiBackend::new(provider.clone(), Arc::clone(&transport))
+                },
             )
             .bind(
                 Exact::new(format!("urn:llm:{}:up", provider.provider)),
@@ -681,6 +713,7 @@ pub fn space_with_secrets(
 /// `needs=` resolved over the trait profiles, else the configured default) and
 /// re-issues the request to `urn:llm:<provider>:ask`.
 pub struct AskFacade {
+    budget: Option<Arc<TokenBudget>>,
     registry: Registry,
     transport: Arc<dyn HttpTransport>,
 }
@@ -691,6 +724,7 @@ impl AskFacade {
     /// registry's default. The transport is used only for trait discovery.
     pub fn new(registry: Registry, transport: Arc<dyn HttpTransport>) -> Self {
         AskFacade {
+            budget: None,
             registry,
             transport,
         }
@@ -710,11 +744,20 @@ impl AskFacade {
         let provider = if let Some(name) = provider {
             name.to_string()
         } else if let Some(needs) = needs {
+            budget::check(inv, self.budget.as_deref())?;
             parse_needs(needs)?;
             let (effective, _) = effective_registry(&self.registry, &self.transport, inv).await;
-            select_reachable(inv, &effective, needs, "urn:llm:ask")?
-                .provider
-                .clone()
+            let selected = select_reachable(inv, &effective, needs, "urn:llm:ask")?;
+            if selected.caps.tools == Some(false)
+                && chat::Chat::read(
+                    inv,
+                    requested_face(inv, &TEXT_OR_JSON)? == "application/json",
+                )?
+                .uses_tools
+            {
+                return Err(chat::unsupported(&selected.provider));
+            }
+            selected.provider.clone()
         } else {
             self.registry.default.clone()
         };
@@ -780,6 +823,7 @@ impl Endpoint for AskFacade {
 
 /// `urn:llm:<provider>:ask` — one OpenAI-compatible chat backend over REST.
 pub struct OpenAiBackend {
+    budget: Option<Arc<TokenBudget>>,
     /// `llm-<provider>-ask`: one id per bound backend (ledger #2637).
     id: String,
     config: OpenAiConfig,
@@ -790,6 +834,7 @@ impl OpenAiBackend {
     /// A backend for `config`, sending over `transport`.
     pub fn new(config: OpenAiConfig, transport: Arc<dyn HttpTransport>) -> Self {
         OpenAiBackend {
+            budget: None,
             id: format!("llm-{}-ask", config.provider),
             config,
             transport,
@@ -850,29 +895,24 @@ impl OpenAiBackend {
             &format!("urn:llm:{}:ask", self.config.provider),
         )?;
 
-        // Prompt: explicit `prompt=`, else the piped `content`.
-        let prompt = inv
-            .inline_str("prompt")
-            .or_else(|_| inv.inline_str("content"))
-            .map_err(|_| Error::MissingArgument("prompt".to_string()))?;
-        // Every optional input is read, and refused if unreadable, BEFORE any
-        // request leaves: a malformed one costs no probe and sends nothing.
+        let face = requested_face(inv, &TEXT_OR_JSON)?;
+        let chat = chat::Chat::read(inv, face == "application/json")?;
+        if chat.uses_tools && self.config.caps.tools == Some(false) {
+            return Err(chat::unsupported(&self.config.provider));
+        }
+        let (limit, max_tokens) = budget::check(inv, self.budget.as_deref())?;
+        let metered = limit.is_some() || self.budget.is_some();
         let named_model = optional_str(inv, "model")?;
-        let system = optional_str(inv, "system")?;
         let temperature = optional_str(inv, "temperature")?
             .map(parse_temperature)
             .transpose()?;
-        let max_tokens = optional_str(inv, "max_tokens")?
-            .map(parse_max_tokens)
-            .transpose()?;
-        let face = requested_face(inv, &TEXT_OR_JSON)?;
-        let streaming = streaming && face != "application/json";
+        let streaming = streaming && face != "application/json" && !metered;
 
         // `model=` wins verbatim — always, for a discovering provider too: the
         // caller named a model, and naming one is never a request to go looking.
         // Otherwise: the configured id, else whatever the server serves now.
-        let model = match named_model {
-            Some(named) => named.to_string(),
+        let (model, advertised) = match named_model {
+            Some(named) => (named.to_string(), None),
             None => {
                 resolve_model(
                     self.transport.as_ref(),
@@ -881,17 +921,15 @@ impl OpenAiBackend {
                     &format!("urn:llm:{}:ask", self.config.provider),
                 )
                 .await?
-                .0
             }
         };
-
-        let mut messages = Vec::new();
-        if let Some(system) = system {
-            messages.push(json!({ "role": "system", "content": system }));
+        if chat.uses_tools && advertised.and_then(|caps| caps.tools) == Some(false) {
+            return Err(chat::unsupported(&self.config.provider));
         }
-        messages.push(json!({ "role": "user", "content": prompt }));
-
-        let mut payload = json!({ "model": model, "messages": messages, "stream": streaming });
+        let mut payload = json!({ "model": model, "messages": chat.messages, "stream": streaming });
+        if let Some(tools) = &chat.tools {
+            payload["tools"] = json!(tools);
+        }
         if let Some(t) = temperature {
             payload["temperature"] = json!(t);
         }
@@ -900,6 +938,13 @@ impl OpenAiBackend {
         }
 
         let headers = provider_headers(inv, &self.config, true).await?;
+        let reservation = if metered {
+            let hold = budget::Reservation::reserve(self.budget.as_deref(), limit, max_tokens)?;
+            payload["max_tokens"] = json!(max_tokens.unwrap_or(hold.limit));
+            Some(hold)
+        } else {
+            None
+        };
         let mut response = post_response(self.transport.as_ref(), &url, &headers, &payload).await?;
         let mut answered_by = model;
 
@@ -907,7 +952,8 @@ impl OpenAiBackend {
         // (the demo moved hosts, the model was never pulled). A request that
         // names `model=` explicitly errors honestly — never substitute — but a
         // defaulted one resolves against what IS installed and retries once.
-        if response.status == 404 && named_model.is_none() {
+        // A metered attempt without usage cannot fund an automatic retry.
+        if response.status == 404 && named_model.is_none() && !metered {
             // Smallest model the server SAYS can chat. A substitution the caller
             // did not ask for needs evidence: an embedder may sort first
             // (they're tiny) but can't answer a chat request, and a listing
@@ -921,7 +967,10 @@ impl OpenAiBackend {
                 .and_then(|models| {
                     models
                         .into_iter()
-                        .find(|m| m.capabilities.iter().any(|c| c == "completion"))
+                        .find(|m| {
+                            m.capabilities.iter().any(|c| c == "completion")
+                                && (!chat.uses_tools || model_supports(m, "tools"))
+                        })
                         .map(|m| m.model)
                 });
             if let Some(first) = fallback {
@@ -946,19 +995,31 @@ impl OpenAiBackend {
 
         if response.status >= 400 {
             let response = receive(response).await?;
-            let caller_text: Vec<&str> = std::iter::once(prompt).chain(system).collect();
-            return Err(status_failure(
-                inv,
-                &response,
-                format!(
-                    "llm backend returned {}: {}",
-                    response.status,
+            if let Some(hold) = reservation {
+                if let Ok(body) = serde_json::from_slice::<Value>(&response.body) {
+                    if let Some(usage) = body.get("usage") {
+                        hold.settle(usage)?;
+                    }
+                }
+            }
+            let detail = match chat.prompt {
+                Some(prompt) if chat.tools.is_none() => {
+                    let caller_text: Vec<&str> =
+                        std::iter::once(prompt).chain(chat.system).collect();
                     error_detail(
                         &response,
                         &caller_text,
-                        &provider_credentials(&self.config, &headers)
+                        &provider_credentials(&self.config, &headers),
                     )
-                ),
+                }
+                _ => "Check the provider's message and tool requirements. \
+                      Response details withheld to protect conversation data."
+                    .into(),
+            };
+            return Err(status_failure(
+                inv,
+                &response,
+                format!("llm backend returned {}: {detail}", response.status),
             ));
         }
 
@@ -977,20 +1038,33 @@ impl OpenAiBackend {
         let response = receive(response).await?;
         let parsed: Value = serde_json::from_slice(&response.body)
             .map_err(|e| Error::Endpoint(format!("llm: response was not JSON: {e}")))?;
+        if let Some(hold) = reservation {
+            hold.settle(&parsed["usage"])?;
+        }
         let choice = &parsed["choices"][0];
-        let text = choice["message"]["content"].as_str().ok_or_else(|| {
-            Error::Endpoint("llm: no choices[0].message.content in response".to_string())
-        })?;
+        let calls = chat::answer_calls(choice, face == "application/json")?;
+        let text = match &choice["message"]["content"] {
+            Value::String(text) => text.as_str(),
+            Value::Null if !calls.is_empty() => "",
+            _ => {
+                return Err(Error::Endpoint(
+                    "llm: no choices[0].message.content in response".to_string(),
+                ))
+            }
+        };
 
         // Default: the completion text. `as=application/json`: a normalized
         // envelope. Uncacheable by default (generation is non-deterministic).
         if face == "application/json" {
-            let envelope = json!({
+            let mut envelope = json!({
                 "text": text,
                 "model": parsed["model"].as_str().unwrap_or(answered_by.as_str()),
                 "finish_reason": choice["finish_reason"].as_str(),
                 "usage": parsed.get("usage").cloned().unwrap_or(Value::Null),
             });
+            if !calls.is_empty() {
+                envelope["tool_calls"] = json!(calls);
+            }
             Ok(Representation::new(
                 ReprType::new("application/json").with_param("charset", "utf-8"),
                 serde_json::to_vec(&envelope).unwrap_or_default(),
@@ -1239,8 +1313,29 @@ fn ask_description(id: &str, summary: &str) -> Description {
         .verb(Verb::Source)
         .input(
             ArgSpec::new("prompt")
-                .summary("the user prompt (or pipe it in as content)")
-                .class(XSD_STRING),
+                .summary("supply prompt, piped content or messages")
+                .class(XSD_STRING)
+                .optional(),
+        )
+        .input(
+            ArgSpec::new("messages")
+                .summary("JSON array of chat messages instead of prompt and system")
+                .class(XSD_STRING)
+                .optional(),
+        )
+        .input(
+            ArgSpec::new("tools")
+                .summary(
+                    "JSON array of function definitions. Use as=application/json for tool calls.",
+                )
+                .class(XSD_STRING)
+                .optional(),
+        )
+        .input(
+            ArgSpec::new("token_limit")
+                .summary("per-call input plus output token ceiling, bounded by the host budget")
+                .class(XSD_NON_NEGATIVE_INTEGER)
+                .optional(),
         )
         .input(
             ArgSpec::new("model")
@@ -1268,7 +1363,7 @@ fn ask_description(id: &str, summary: &str) -> Description {
         )
         .input(
             ArgSpec::new("as")
-                .summary("application/json for a {text,model,usage} envelope; default text/plain")
+                .summary("application/json for text, model, finish reason, usage and any tool calls. Default text/plain.")
                 .class(XSD_STRING)
                 .one_of(TEXT_OR_JSON)
                 .default_value(TEXT_OR_JSON[0])
@@ -2491,7 +2586,14 @@ async fn resolve_model(
     models
         .into_iter()
         .find(|m| model_supports(m, "completion"))
-        .map(|m| (m.model, m.advertised))
+        .map(|m| {
+            let mut advertised = m.advertised;
+            if !m.capabilities.is_empty() {
+                advertised.get_or_insert_with(Caps::default).tools =
+                    Some(m.capabilities.iter().any(|c| c == "tools"));
+            }
+            (m.model, advertised)
+        })
         .ok_or_else(|| {
             Error::Endpoint(format!(
                 "{who}: could not discover a model at `{}` — this provider declares no \

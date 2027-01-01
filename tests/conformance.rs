@@ -46,11 +46,9 @@
 //! Nothing is `pure`: every cacheable result reads the registry. No opt-outs:
 //! every action fires against the stub. BODIES probes deterministic answers;
 //! live answers remain explicitly unprobed with the suite's volatility reason. `REQUIRED`
-//! (conformance 0.8.0) resolves each ask again without its `prompt` and
-//! selection without its `needs`, and each must be refused with a typed
-//! `MissingArgument`; the stub's `/v1/chat/completions` count proves those
-//! drops never reached a backend (`assert_stub_footprint`: one ask per action,
-//! as before the check existed). One per-check waiver, the same in
+//! checks selection without `needs` and embeddings without each required input.
+//! Asks accept alternative inputs. The missing-input refusal is exercised in
+//! `tests/conversations.rs`. One per-check waiver, the same in
 //! every full walk: `CACHEABLE` for `llm-config`, whose golden thread is the
 //! registry thread `urn:llm:config` — its own name. Since conformance 0.5.0 a
 //! Source-only endpoint whose only thread is its own name is reported as caching
@@ -96,7 +94,7 @@
 //! - **The manifold states the contract**
 //!   ([`the_manifold_states_the_contract`]): every input has a class, every
 //!   action that reaches the network, and selection, declares exactly
-//!   `urn:cap:net:*` and the config reads declare nothing, and only `prompt` /
+//!   `urn:cap:net:*` and the config reads declare nothing, and only
 //!   `needs` / `text` and `model` are required. That a required input is really required is
 //!   `REQUIRED`'s since conformance 0.8.0 (PENDING #5/#49); which inputs are
 //!   required, and that no other one is, stays pinned here.
@@ -453,6 +451,14 @@ fn kernel(registry: Registry) -> Kernel {
 /// passed in — so it is declared **host-named** and claims no name (ledger
 /// #987). `llm-config`'s `CACHEABLE` is waived with [`CONFIG_THREAD_IS_ITS_OWN_NAME`].
 fn walk(suite: Suite, registry: Registry) -> Report {
+    // Neither prompt nor messages alone is mandatory. Pick one for RESOLVES.
+    let mut suite = suite.fixture(Fixture::new("llm-ask", Verb::Source).arg("prompt", PROMPT));
+    for provider in &registry.providers {
+        suite = suite.fixture(
+            Fixture::new(format!("llm-{}-ask", provider.provider), Verb::Source)
+                .arg("prompt", PROMPT),
+        );
+    }
     let space = space(registry);
     let kernel = Kernel::new(space.clone());
     suite
@@ -470,8 +476,8 @@ fn walk(suite: Suite, registry: Registry) -> Report {
 }
 
 /// The suite for this module: `llm-select` needs a `needs=` the grammar
-/// admits (the suite's `x` is a grammar error, PENDING #7/#33); everything
-/// else resolves with the minimal inputs its ArgSpecs allow. Selection also
+/// admits (the suite's `x` is a grammar error, PENDING #7/#33). The
+/// ask fixtures choose prompt from the alternatives. Selection also
 /// needs the concrete stub host grant: BODIES retains this caller for its bounded
 /// collect, whereas a root probe synthesizes only the declared net requirement
 /// (`urn:cap:net:*`), which does not grant access to a particular backend host.
@@ -671,11 +677,15 @@ fn origin_failures(suite: Suite) -> Suite {
         .fold(suite, |suite, id| {
             suite
                 .fails_under(
-                    Fixture::new(id, Verb::Source).arg("model", LIMITED_MODEL),
+                    Fixture::new(id, Verb::Source)
+                        .arg("prompt", PROMPT)
+                        .arg("model", LIMITED_MODEL),
                     FailureClass::RetryAfter,
                 )
                 .fails_under(
-                    Fixture::new(id, Verb::Source).arg("model", LOCKED_MODEL),
+                    Fixture::new(id, Verb::Source)
+                        .arg("prompt", PROMPT)
+                        .arg("model", LOCKED_MODEL),
                     FailureClass::Refused,
                 )
         })
@@ -1113,7 +1123,7 @@ fn a_prompt_never_appears_in_the_errors_this_module_composes() {
 /// The contract as the manifold states it: one Source action per endpoint,
 /// every input has a class, every network action and selection declare
 /// exactly the net wildcard and every config read declares nothing, and only
-/// `prompt` (the asks), `needs` (selection), and `text` and `model` (the
+/// `needs` (selection), and `text` and `model` (the
 /// embeddings: a model is always named) are required.
 #[test]
 fn the_manifold_states_the_contract() {
@@ -1148,9 +1158,7 @@ fn the_manifold_states_the_contract() {
             .filter(|i| i.required)
             .map(|i| i.name.as_str())
             .collect();
-        let expected: &[&str] = if iri.ends_with(":ask") {
-            &["prompt"]
-        } else if iri.ends_with(":embed") {
+        let expected: &[&str] = if iri.ends_with(":embed") {
             &["text", "model"]
         } else if *iri == "urn:llm:select" {
             &["needs"]
